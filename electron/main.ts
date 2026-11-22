@@ -330,7 +330,15 @@ function createWindow(): BrowserWindow {
             });
 
             // 3. Voice activation status query via secure preload bridge
-            const status = await winAny.__GET_VOICE_STATUS__?.();
+            let status = await winAny.__GET_VOICE_STATUS__?.();
+            for (let i = 0; i < 100 && !status?.modelLoaded; i++) {
+              if (i % 10 === 0) {
+                console.log(`[test:stage4] Waiting for Python helper process & model initialization (${(i * 0.3).toFixed(1)}s)...`);
+              }
+              await sleep(300);
+              status = await winAny.__GET_VOICE_STATUS__?.();
+            }
+
             results.push({
               test: 'Voice activation status accessible via desktopAssistant API',
               pass: Boolean(status && typeof status.isMicEnabled === 'boolean'),
@@ -345,9 +353,9 @@ function createWindow(): BrowserWindow {
 
             // 4. Model loading report: correctly reports model loaded status without pretending
             results.push({
-              test: 'Custom model status reported accurately (not spoofed)',
-              pass: typeof status?.modelLoaded === 'boolean',
-              actual: `modelLoaded=\${status?.modelLoaded}, path=\${status?.modelPath}`,
+              test: 'Custom model is loaded and verified by openWakeWord engine',
+              pass: status?.modelLoaded === true && status?.modelName === 'mischief_managed' && Boolean(status?.modelPath && status.modelPath.endsWith('mischief_managed.onnx')),
+              actual: 'modelLoaded=' + status?.modelLoaded + ', path=' + status?.modelPath,
             });
 
             // 5. Verify mic disabled state means no audio capture

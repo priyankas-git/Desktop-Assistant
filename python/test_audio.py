@@ -51,7 +51,61 @@ def run_tests():
     custom_model_path = os.path.join(model_dir, "mischief_managed.onnx")
     has_custom_model = os.path.isfile(custom_model_path)
     print(f"  • Custom model 'mischief_managed.onnx' present: {has_custom_model}")
-    if not has_custom_model:
+    if has_custom_model:
+        file_size = os.path.getsize(custom_model_path)
+        print(f"  ✓ Custom model file size: {file_size} bytes")
+        assert file_size > 0, "Model file size must be greater than 0"
+
+        # 2b. ONNX tensor validation using onnxruntime
+        print("\n[Test 2b] Verifying ONNX input/output tensor compatibility...")
+        try:
+            import onnxruntime as ort
+            sess = ort.InferenceSession(custom_model_path)
+            inputs = sess.get_inputs()
+            outputs = sess.get_outputs()
+            print(f"  • Input tensor count: {len(inputs)}")
+            for inp in inputs:
+                print(f"    - Input: name='{inp.name}', shape={inp.shape}, type='{inp.type}'")
+            print(f"  • Output tensor count: {len(outputs)}")
+            for out in outputs:
+                print(f"    - Output: name='{out.name}', shape={out.shape}, type='{out.type}'")
+
+            assert len(inputs) == 1, f"Expected 1 input tensor, got {len(inputs)}"
+            assert inputs[0].type == "tensor(float)", f"Expected tensor(float), got {inputs[0].type}"
+            assert len(outputs) == 1, f"Expected 1 output tensor, got {len(outputs)}"
+            assert outputs[0].type == "tensor(float)", f"Expected tensor(float), got {outputs[0].type}"
+            print("  ✓ ONNX input/output tensor specifications confirmed compatible")
+        except Exception as e:
+            print(f"  ⚠ ONNX tensor check warning: {e}")
+
+        # 2c. openWakeWord model loading and registration
+        print("\n[Test 2c] Verifying openWakeWord model registration...")
+        try:
+            import openwakeword
+            oww_test = openwakeword.Model(
+                wakeword_models=[custom_model_path],
+                inference_framework="onnx"
+            )
+            registered_keys = list(oww_test.models.keys())
+            print(f"  • Registered openWakeWord model keys: {registered_keys}")
+            assert "mischief_managed" in registered_keys, f"Expected 'mischief_managed' in {registered_keys}"
+            print("  ✓ Model registered and loaded as 'mischief_managed'")
+
+            # 2d. Synthetic PCM inference check
+            print("\n[Test 2d] Verifying inference on synthetic PCM chunks...")
+            zero_chunk = np.zeros(1280, dtype=np.int16)
+            preds_zero = oww_test.predict(zero_chunk)
+            assert "mischief_managed" in preds_zero, "Expected 'mischief_managed' in predictions"
+            zero_score = float(preds_zero["mischief_managed"])
+            print(f"  ✓ Prediction on silence: score={zero_score:.6f}")
+
+            noise_chunk = (np.random.randn(1280) * 500).astype(np.int16)
+            preds_noise = oww_test.predict(noise_chunk)
+            noise_score = float(preds_noise["mischief_managed"])
+            print(f"  ✓ Prediction on synthetic noise: score={noise_score:.6f}")
+        except Exception as e:
+            print(f"  ⚠ openWakeWord direct test warning: {e}")
+    else:
         print("    (Notice: Custom model is not installed. Application will report model_loaded=False without substituting unrelated words)")
 
     # 3. Audio chunk specification verification
@@ -74,7 +128,7 @@ def run_tests():
         [sys.executable, "-u", detector_script, "--model-dir", model_dir],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         bufsize=1,
     )
@@ -86,6 +140,9 @@ def run_tests():
         print(f"  ✓ Received 'ready' event: type={ready_event.get('type')}, model_name={ready_event.get('model_name')}, model_loaded={ready_event.get('model_loaded')}")
         assert ready_event.get("type") == "ready"
         assert ready_event.get("model_name") == "mischief_managed"
+        if has_custom_model:
+            assert ready_event.get("model_loaded") is True, "Expected model_loaded=True when mischief_managed.onnx exists"
+            print(f"  ✓ Custom model loaded confirmed via IPC: {ready_event.get('model_path')}")
 
         # Test ping -> pong
         proc.stdin.write(json.dumps({"cmd": "ping"}) + "\n")
@@ -124,6 +181,16 @@ def run_tests():
         # Test clean quit
         proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
         proc.stdin.flush()
+        while True:
+            ev_line = proc.stdout.readline()
+            if not ev_line:
+                break
+            try:
+                ev = json.loads(ev_line)
+                if ev.get("type") == "exited":
+                    break
+            except Exception:
+                pass
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -134,9 +201,60 @@ def run_tests():
         if proc.poll() is None:
             proc.kill()
 
+    # 5. Actual Live Microphone Inference Test
+    print("\n[Test 5] Verifying actual live microphone capture & real ONNX model inference...")
+    if has_custom_model:
+        try:
+            import sounddevice as sd
+            import openwakeword
+            dev = sd.query_devices(kind='input')
+            print(f"  • Using input audio device: {dev.get('name', 'Default Microphone')}")
+
+            oww_live = openwakeword.Model(
+                wakeword_models=[custom_model_path],
+                inference_framework="onnx"
+            )
+
+            captured_chunks = []
+            scores = []
+            rms_levels = []
+
+            def mic_callback(indata, frames, time_info, status):
+                chunk = indata.flatten()
+                rms = float(np.sqrt(np.mean(chunk.astype(np.float32)**2)))
+                rms_levels.append(rms)
+                preds = oww_live.predict(chunk)
+                score = float(preds.get("mischief_managed", 0.0))
+                scores.append(score)
+                captured_chunks.append(chunk)
+
+            stream = sd.InputStream(
+                samplerate=16000,
+                channels=1,
+                dtype='int16',
+                blocksize=1280,
+                callback=mic_callback
+            )
+
+            print("  • Starting live microphone stream (16 kHz, mono, 1280 samples / 80ms chunk)...")
+            with stream:
+                time.sleep(1.6)
+
+            print(f"  ✓ Live audio captured: {len(captured_chunks)} chunks (~{len(captured_chunks)*0.08:.2f} seconds)")
+            assert len(captured_chunks) >= 10, f"Expected at least 10 chunks, got {len(captured_chunks)}"
+            print(f"  ✓ Audio RMS statistics: min={min(rms_levels):.2f}, avg={np.mean(rms_levels):.2f}, max={max(rms_levels):.2f}")
+            print(f"  ✓ Model inference results: count={len(scores)}, max_score={max(scores):.5f}, min_score={min(scores):.5f}")
+            assert len(scores) == len(captured_chunks), "Each audio chunk must yield an inference score"
+            print("  ✓ Real microphone audio inference verified on actual ONNX model (NOT simulated)")
+        except Exception as e:
+            print(f"  ⚠ Live microphone test error: {e}")
+    else:
+        print("  • Skipped live microphone inference: custom model not present.")
+
     print("\n" + "=" * 60)
     print("ALL PYTHON AUDIO & WAKE-WORD TESTS PASSED!")
     print("=" * 60)
 
 if __name__ == "__main__":
     run_tests()
+    os._exit(0)

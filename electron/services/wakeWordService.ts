@@ -46,6 +46,10 @@ export class WakeWordService {
 
   constructor() {
     this.pythonProcess = new PythonProcess();
+    const candidatePath = path.join(process.cwd(), 'models', 'wake_words', 'mischief_managed.onnx');
+    if (fs.existsSync(candidatePath)) {
+      this.modelPath = candidatePath;
+    }
     try {
       this.settingsFilePath = path.join(app.getPath('userData'), 'voice-settings.json');
     } catch {
@@ -110,6 +114,7 @@ export class WakeWordService {
       this.modelPath = (event.model_path as string) || null;
       this.isListening = Boolean(event.is_listening);
       this.lastError = (event.error as string) || null;
+      console.log(`[WakeWordService] Event ${type}: modelLoaded=${this.modelLoaded}, path=${this.modelPath}`);
       this.broadcastStatus();
     } else if (type === 'listening_started') {
       this.isListening = true;
