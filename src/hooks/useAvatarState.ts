@@ -12,6 +12,7 @@ import {
   DEFAULT_IDLE_TIMEOUT_MS,
 } from '../types/avatar';
 import { useIdleTimer } from './useIdleTimer';
+import { ActionResult } from '../types/electron';
 
 export interface UseAvatarStateReturn {
   lifecycleState: AvatarLifecycleState;
@@ -184,12 +185,39 @@ export function useAvatarState(): UseAvatarStateReturn {
       wakeUp(Boolean(info?.voiceActivated));
     });
 
+    const unsubRecordActivity = window.desktopAssistant?.lifecycle?.onRecordActivity?.(() => {
+      idleTimer.recordActivity();
+    });
+
     const unsubStatus = window.desktopAssistant?.voiceActivation?.onStatusChanged?.((status) => {
       setIsMicEnabled(Boolean(status.isMicEnabled));
       setIsListening(Boolean(status.isListening));
     });
 
     const unsubWakeWord = window.desktopAssistant?.voiceActivation?.onWakeWordDetected?.(() => {
+      idleTimer.recordActivity();
+    });
+
+    // Stage 5 Continuous Voice Command listeners
+    const unsubCmdListening = window.desktopAssistant?.voiceCommand?.onCommandListening?.((info) => {
+      setExpressionState('listening');
+      setDialogueText("I'm listening!");
+      if (!info?.silentReArm) {
+        idleTimer.recordActivity();
+      }
+    });
+
+    const unsubCmdResult = window.desktopAssistant?.voiceCommand?.onCommandResult?.((result: ActionResult) => {
+      if (result.expression && ['happy', 'listening', 'speaking', 'sleeping'].includes(result.expression)) {
+        setExpressionState(result.expression);
+      } else {
+        setExpressionState('happy');
+      }
+      setDialogueText(result.message);
+      idleTimer.recordActivity();
+    });
+
+    const unsubCmdCancelled = window.desktopAssistant?.voiceCommand?.onCommandCancelled?.(() => {
       idleTimer.recordActivity();
     });
 
@@ -200,14 +228,19 @@ export function useAvatarState(): UseAvatarStateReturn {
       unsubManualSleep?.();
       unsubGoToSleep?.();
       unsubWakeUp?.();
+      unsubRecordActivity?.();
       unsubStatus?.();
       unsubWakeWord?.();
+      unsubCmdListening?.();
+      unsubCmdResult?.();
+      unsubCmdCancelled?.();
     };
   }, [setExpression, goToSleep, wakeUp, idleTimer]);
 
   // Keyboard shortcut listener:
   // Ctrl+Shift+S -> manual sleep
   // Ctrl+Shift+D -> dev tools toggle
+  // Escape -> cancel command
   // 1-4 -> mood switches
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -217,6 +250,8 @@ export function useAvatarState(): UseAvatarStateReturn {
       } else if (e.ctrlKey && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
         e.preventDefault();
         setShowDevControls((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        window.desktopAssistant?.voiceCommand?.cancelCommand?.();
       } else if (e.key === '1') {
         setExpression('happy');
       } else if (e.key === '2') {
@@ -256,6 +291,16 @@ export function useAvatarState(): UseAvatarStateReturn {
     window.__TOGGLE_MIC__ = () => {
       return window.desktopAssistant?.voiceActivation?.toggleMic?.() ?? Promise.resolve(undefined);
     };
+    window.__SIMULATE_COMMAND__ = (text: string) => {
+      return window.desktopAssistant?.voiceCommand?.simulateCommand?.(text);
+    };
+    window.__START_COMMAND_CAPTURE__ = () => {
+      return window.desktopAssistant?.voiceCommand?.startListening?.() ?? Promise.resolve();
+    };
+    window.__CANCEL_COMMAND__ = () => {
+      return window.desktopAssistant?.voiceCommand?.cancelCommand?.() ?? Promise.resolve();
+    };
+    window.__GET_DIALOGUE_TEXT__ = () => dialogueText;
 
     return () => {
       delete window.__TOGGLE_DEV_CONTROLS__;
@@ -268,8 +313,12 @@ export function useAvatarState(): UseAvatarStateReturn {
       delete window.__SIMULATE_WAKE_WORD__;
       delete window.__GET_VOICE_STATUS__;
       delete window.__TOGGLE_MIC__;
+      delete window.__SIMULATE_COMMAND__;
+      delete window.__START_COMMAND_CAPTURE__;
+      delete window.__CANCEL_COMMAND__;
+      delete window.__GET_DIALOGUE_TEXT__;
     };
-  }, [setExpression, idleTimer, lifecycleState, wakeUp, goToSleep]);
+  }, [setExpression, idleTimer, lifecycleState, wakeUp, goToSleep, dialogueText]);
 
   return {
     lifecycleState,

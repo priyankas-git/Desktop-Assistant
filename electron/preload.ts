@@ -5,6 +5,7 @@ export interface LifecycleActions {
   getState: () => Promise<'sleeping' | 'awake'>;
   onGoToSleep: (callback: (info?: { voiceActivated?: boolean }) => void) => () => void;
   onWakeUp: (callback: (info?: { voiceActivated?: boolean }) => void) => () => void;
+  onRecordActivity: (callback: () => void) => () => void;
 }
 
 export interface WindowActions {
@@ -26,7 +27,20 @@ export interface VoiceActivationStatus {
   modelName: string;
   modelPath: string | null;
   error?: string | null;
+  wakeModelName: string;
+  wakeModelLoaded: boolean;
+  wakeModelPath: string | null;
+  wakeModelError?: string | null;
+  sleepModelName: string;
+  sleepModelLoaded: boolean;
+  sleepModelPath: string | null;
+  sleepModelError?: string | null;
+  missingModels?: string[];
+  wakeScoreThreshold?: number;
+  sleepScoreThreshold?: number;
   activeDevice?: string;
+  isCapturingCommand?: boolean;
+  continuousSessionActive?: boolean;
 }
 
 export interface WakeWordDetectionData {
@@ -35,6 +49,15 @@ export interface WakeWordDetectionData {
   state: 'sleeping' | 'awake';
   simulated?: boolean;
   timestamp: number;
+}
+
+export interface ActionResult {
+  success: boolean;
+  message: string;
+  expression: 'happy' | 'listening' | 'speaking' | 'sleeping';
+  category: string;
+  details?: Record<string, unknown>;
+  shouldSleep?: boolean;
 }
 
 export interface VoiceActivationActions {
@@ -46,12 +69,22 @@ export interface VoiceActivationActions {
   onWakeWordDetected: (callback: (data: WakeWordDetectionData) => void) => () => void;
 }
 
+export interface VoiceCommandActions {
+  startListening: () => Promise<void>;
+  cancelCommand: () => Promise<void>;
+  simulateCommand: (text: string) => Promise<ActionResult>;
+  onCommandListening: (callback: (info?: { silentReArm?: boolean }) => void) => () => void;
+  onCommandResult: (callback: (result: ActionResult) => void) => () => void;
+  onCommandCancelled: (callback: () => void) => () => void;
+}
+
 export interface DesktopAssistantAPI {
   version: string;
   platform: string;
   windowActions: WindowActions;
   lifecycle: LifecycleActions;
   voiceActivation: VoiceActivationActions;
+  voiceCommand: VoiceCommandActions;
   getAppVersion: () => Promise<string>;
 }
 
@@ -70,6 +103,11 @@ const api: DesktopAssistantAPI = {
       const handler = (_event: Electron.IpcRendererEvent, info?: { voiceActivated?: boolean }) => callback(info);
       ipcRenderer.on('companion:wake-up', handler);
       return () => ipcRenderer.removeListener('companion:wake-up', handler);
+    },
+    onRecordActivity: (callback: () => void) => {
+      const handler = () => callback();
+      ipcRenderer.on('companion:record-activity', handler);
+      return () => ipcRenderer.removeListener('companion:record-activity', handler);
     },
   },
   windowActions: {
@@ -115,6 +153,26 @@ const api: DesktopAssistantAPI = {
       const handler = (_event: Electron.IpcRendererEvent, data: WakeWordDetectionData) => callback(data);
       ipcRenderer.on('voice:wake-word-detected', handler);
       return () => ipcRenderer.removeListener('voice:wake-word-detected', handler);
+    },
+  },
+  voiceCommand: {
+    startListening: () => ipcRenderer.invoke('voice-command:start-listening'),
+    cancelCommand: () => ipcRenderer.invoke('voice-command:cancel'),
+    simulateCommand: (text: string) => ipcRenderer.invoke('voice-command:simulate', text),
+    onCommandListening: (callback: (info?: { silentReArm?: boolean }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, info?: { silentReArm?: boolean }) => callback(info);
+      ipcRenderer.on('companion:command-listening', handler);
+      return () => ipcRenderer.removeListener('companion:command-listening', handler);
+    },
+    onCommandResult: (callback: (result: ActionResult) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, result: ActionResult) => callback(result);
+      ipcRenderer.on('companion:command-result', handler);
+      return () => ipcRenderer.removeListener('companion:command-result', handler);
+    },
+    onCommandCancelled: (callback: () => void) => {
+      const handler = () => callback();
+      ipcRenderer.on('companion:command-cancelled', handler);
+      return () => ipcRenderer.removeListener('companion:command-cancelled', handler);
     },
   },
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),

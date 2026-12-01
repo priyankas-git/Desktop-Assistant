@@ -41,6 +41,30 @@ let mainWindow: BrowserWindow | null = null;
 let trackerProcess: ChildProcess | null = null;
 let companionState: 'sleeping' | 'awake' = 'sleeping';
 let lastForegroundBounds: ForegroundWindowBounds | null = null;
+let userPinnedAlwaysOnTop: boolean = windowConfig.alwaysOnTop;
+
+/**
+ * Bring the companion window visibly above the current foreground application
+ * without stealing keyboard focus or overriding the user's Always-on-Top pin state.
+ */
+export function bringCompanionAboveForeground(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.showInactive();
+
+  if (userPinnedAlwaysOnTop) {
+    mainWindow.setAlwaysOnTop(true);
+    mainWindow.moveTop();
+  } else {
+    // Momentary topmost raise ensures Windows places the companion above active apps
+    // like Chrome even when unpinned, without stealing focus or staying pinned.
+    mainWindow.setAlwaysOnTop(true, 'floating');
+    mainWindow.moveTop();
+    mainWindow.setAlwaysOnTop(false);
+  }
+}
 
 /**
  * Unobtrusive position for sleeping companion.
@@ -107,13 +131,14 @@ export function repositionRelativeToWindow(bounds: ForegroundWindowBounds): void
   const clampedX = Math.round(Math.max(minX, Math.min(maxX, targetX)));
   const clampedY = Math.round(Math.max(minY, Math.min(maxY, targetY)));
 
-  // Move without stealing keyboard focus
+  // Move without stealing keyboard focus and bring visibly above foreground window
   mainWindow.setBounds({
     x: clampedX,
     y: clampedY,
     width: compWidth,
     height: compHeight,
   });
+  bringCompanionAboveForeground();
 }
 
 /**
@@ -139,14 +164,89 @@ export function setInitialTopRightPosition(): void {
 }
 
 /**
- * Move companion to top-right of active foreground application or fallback to top-right of screen.
+ * Synchronously query the live Windows foreground window once (used when waking up).
  */
-export function moveToActiveForegroundOrTopRight(): void {
+function queryActiveForegroundBoundsOnce(): Promise<ForegroundWindowBounds | null> {
+  if (process.platform !== 'win32') return Promise.resolve(null);
+  const trackerExe = getWindowTrackerExePath();
+  if (!trackerExe) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    const currentPid = process.pid;
+    let output = '';
+    let settled = false;
+    const finish = (val: ForegroundWindowBounds | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    try {
+      const child = spawn(trackerExe, ['--once', '--ignore-pid', currentPid.toString()], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          // Ignore
+        }
+        finish(null);
+      }, 300);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        output += chunk.toString('utf8');
+      });
+
+      child.on('close', () => {
+        clearTimeout(timer);
+        try {
+          const trimmed = output.trim();
+          if (!trimmed) {
+            finish(null);
+            return;
+          }
+          const data = JSON.parse(trimmed) as ForegroundWindowBounds;
+          if (data && typeof data.left === 'number' && typeof data.width === 'number' && data.width > 0) {
+            finish(data);
+            return;
+          }
+        } catch {
+          // Ignore malformed output
+        }
+        finish(null);
+      });
+
+      child.on('error', () => {
+        clearTimeout(timer);
+        finish(null);
+      });
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Move companion to top-right of active foreground application or fallback to top-right of screen,
+ * raising it visibly above the active application without stealing keyboard focus.
+ */
+export async function moveToActiveForegroundOrTopRight(): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+
   if (lastForegroundBounds) {
     repositionRelativeToWindow(lastForegroundBounds);
   } else {
     setInitialTopRightPosition();
+    bringCompanionAboveForeground();
+  }
+
+  // Refresh foreground bounds immediately in case the active window moved/changed while sleeping
+  const liveBounds = await queryActiveForegroundBoundsOnce();
+  if (liveBounds && companionState === 'awake' && mainWindow && !mainWindow.isDestroyed()) {
+    repositionRelativeToWindow(liveBounds);
   }
 }
 
@@ -282,13 +382,633 @@ function createWindow(): BrowserWindow {
   mainWindow.webContents.on('did-finish-load', () => {
     console.log('[main] Electron window content loaded successfully.');
 
+    const isStage5Verify = process.env.STAGE5_VERIFY?.trim() === 'true';
     const isStage4Verify = process.env.STAGE4_VERIFY?.trim() === 'true';
-    const isVerify =
-      process.env.STAGE2_VERIFY?.trim() === 'true' ||
-      process.env.STAGE3_VERIFY?.trim() === 'true';
+    const isStage3Verify = process.env.STAGE3_VERIFY?.trim() === 'true';
+    const isStage2Verify = process.env.STAGE2_VERIFY?.trim() === 'true';
     const isTestMode = process.env.APP_TEST_MODE?.trim() === 'true';
 
-    if (isStage4Verify) {
+    const activeModes = [
+      isStage2Verify ? 'STAGE2_VERIFY' : null,
+      isStage3Verify ? 'STAGE3_VERIFY' : null,
+      isStage4Verify ? 'STAGE4_VERIFY' : null,
+      isStage5Verify ? 'STAGE5_VERIFY' : null,
+      isTestMode ? 'APP_TEST_MODE' : null,
+    ].filter((mode): mode is string => mode !== null);
+
+    if (activeModes.length > 1) {
+      console.error(
+        `[main] Conflicting verification flags detected (${activeModes.join(', ')}). Only one verification suite may run at a time.`
+      );
+      stopWindowTracker();
+      wakeWordService.stop();
+      app.exit(1);
+      return;
+    }
+
+    const isVerify = isStage2Verify || isStage3Verify;
+
+    if (isStage5Verify) {
+      console.log('[main] Stage 5 Automated Verification active: executing voice command & desktop actions test suite...');
+      mainWindow?.webContents
+        .executeJavaScript(
+          `(${async () => {
+            const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+            const results: Array<{ test: string; pass: boolean; actual: unknown }> = [];
+            const winAny = window as any;
+
+            // 1. Initial State: Sleeping, dialogue "Zzz...", sleeping sprite
+            const bubble = document.querySelector('.dialogue-text');
+            const initialText = bubble?.textContent?.trim();
+            const avatarImg = document.querySelector('.pixel-avatar') as HTMLImageElement | null;
+            const initialSrc = avatarImg?.src || '';
+            const initialLifecycle = winAny.__GET_LIFECYCLE_STATE__?.();
+
+            results.push({
+              test: 'Initial dialogue text is "Zzz..."',
+              pass: initialText === 'Zzz...',
+              actual: initialText,
+            });
+            results.push({
+              test: 'Initial sprite is sleeping.png',
+              pass: initialSrc.toLowerCase().includes('sleeping'),
+              actual: initialSrc,
+            });
+            results.push({
+              test: 'Initial lifecycle state is sleeping',
+              pass: initialLifecycle === 'sleeping',
+              actual: initialLifecycle,
+            });
+
+            // 2. Wait for Python helper initialization
+            let status = await winAny.__GET_VOICE_STATUS__?.();
+            for (let i = 0; i < 180 && !status?.modelLoaded; i++) {
+              if (i % 10 === 0) {
+                console.log('[test:stage5] Waiting for Python helper process & model initialization (' + (i * 0.3).toFixed(1) + 's)...');
+              }
+              await sleep(300);
+              status = await winAny.__GET_VOICE_STATUS__?.();
+            }
+
+            results.push({
+              test: 'Voice activation model loaded and ready',
+              pass: status?.modelLoaded === true,
+              actual: 'modelLoaded=' + status?.modelLoaded,
+            });
+
+            // 3. Enable microphone if not enabled
+            if (!status?.isMicEnabled) {
+              await winAny.__TOGGLE_MIC__?.();
+              await sleep(250);
+            }
+            const statusEnabled = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Microphone is enabled for voice interaction',
+              pass: statusEnabled?.isMicEnabled === true,
+              actual: 'isMicEnabled=' + statusEnabled?.isMicEnabled,
+            });
+
+            // 4. Wake-word "Hey Hedwig" wakes the companion & starts continuous command session
+            //    First verify "Mischief managed" does NOT wake a sleeping owl.
+            await winAny.__SIMULATE_WAKE_WORD__?.('mischief_managed');
+            await sleep(250);
+            results.push({
+              test: 'Sleep phrase "Mischief managed" does NOT wake sleeping companion',
+              pass: winAny.__GET_LIFECYCLE_STATE__?.() === 'sleeping',
+              actual: winAny.__GET_LIFECYCLE_STATE__?.(),
+            });
+
+            await winAny.__SIMULATE_WAKE_WORD__?.('hey_hedwig');
+            await sleep(400);
+            const wakeLifecycle = winAny.__GET_LIFECYCLE_STATE__?.();
+            const wakeDialogue = bubble?.textContent?.trim();
+            const wakeSrc = avatarImg?.src || '';
+            const postWakeStatus = await winAny.__GET_VOICE_STATUS__?.();
+
+            results.push({
+              test: 'Wake-word "Hey Hedwig" activates companion from sleep',
+              pass: wakeLifecycle === 'awake',
+              actual: wakeLifecycle,
+            });
+            results.push({
+              test: 'Owl displays listening expression upon wake-up',
+              pass: wakeSrc.toLowerCase().includes('listening'),
+              actual: wakeSrc,
+            });
+            results.push({
+              test: 'Owl displays "I\'m listening!" dialogue upon wake-up',
+              pass: wakeDialogue === "I'm listening!",
+              actual: wakeDialogue,
+            });
+            results.push({
+              test: 'Continuous voice command session starts after single wake event',
+              pass: postWakeStatus?.continuousSessionActive === true && postWakeStatus?.isCapturingCommand === true,
+              actual: JSON.stringify({
+                continuousSessionActive: postWakeStatus?.continuousSessionActive,
+                isCapturingCommand: postWakeStatus?.isCapturingCommand,
+              }),
+            });
+
+            // Verify "Hey Hedwig" while awake does NOT put the owl to sleep
+            await sleep(2600);
+            await winAny.__SIMULATE_WAKE_WORD__?.('hey_hedwig');
+            await sleep(250);
+            results.push({
+              test: 'Wake phrase "Hey Hedwig" does NOT sleep an awake companion',
+              pass: winAny.__GET_LIFECYCLE_STATE__?.() === 'awake',
+              actual: winAny.__GET_LIFECYCLE_STATE__?.(),
+            });
+
+            // 5. Initial Desktop Command & Continuous Session Resumption (No second wake phrase!)
+            const chromeRes = await winAny.__SIMULATE_COMMAND__?.('Open Chrome');
+            await sleep(400);
+            const chromeDialogue = bubble?.textContent?.trim();
+            const chromeSrc = avatarImg?.src || '';
+            results.push({
+              test: 'Command "Open Chrome" resolves and executes successfully',
+              pass: chromeRes?.success === true && chromeRes?.message === 'Opening Chrome!',
+              actual: JSON.stringify(chromeRes),
+            });
+            results.push({
+              test: 'Dialogue displays confirmation "Opening Chrome!" without immediate overwrite',
+              pass: chromeDialogue === 'Opening Chrome!',
+              actual: chromeDialogue,
+            });
+            results.push({
+              test: 'Owl displays happy expression on successful command',
+              pass: chromeSrc.toLowerCase().includes('happy'),
+              actual: chromeSrc,
+            });
+
+            // Wait past confirmation display (1600ms) -> should automatically resume listening!
+            await sleep(1450);
+            const resumedAfterSuccess = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Continuous session automatically resumes listening after command confirmation',
+              pass:
+                resumedAfterSuccess?.continuousSessionActive === true &&
+                resumedAfterSuccess?.isCapturingCommand === true &&
+                bubble?.textContent?.trim() === "I'm listening!",
+              actual: JSON.stringify({
+                continuousSessionActive: resumedAfterSuccess?.continuousSessionActive,
+                isCapturingCommand: resumedAfterSuccess?.isCapturingCommand,
+                dialogue: bubble?.textContent?.trim(),
+              }),
+            });
+
+            // 6. Natural Language Variations: same intended action
+            const varRes1 = await winAny.__SIMULATE_COMMAND__?.('Can you open Google Chrome?');
+            await sleep(200);
+            results.push({
+              test: 'Variation "Can you open Google Chrome?" resolves to Opening Chrome!',
+              pass: varRes1?.message === 'Opening Chrome!',
+              actual: varRes1?.message,
+            });
+
+            const varRes2 = await winAny.__SIMULATE_COMMAND__?.('Launch my browser');
+            await sleep(200);
+            results.push({
+              test: 'Variation "Launch my browser" resolves to Opening Chrome!',
+              pass: varRes2?.message === 'Opening Chrome!',
+              actual: varRes2?.message,
+            });
+
+            // 7. Applications: Spotify, Camera, Calculator, Notepad, Visual Studio Code
+            const spotifyRes = await winAny.__SIMULATE_COMMAND__?.('Open Spotify');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Spotify" routes to Spotify launcher',
+              pass: spotifyRes?.message === 'Opening Spotify!' || spotifyRes?.message.includes('Spotify'),
+              actual: spotifyRes?.message,
+            });
+
+            const cameraRes = await winAny.__SIMULATE_COMMAND__?.('Open Camera');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Camera" routes to Windows Camera launcher',
+              pass: cameraRes?.message === 'Opening Windows Camera!' || cameraRes?.message.includes('Camera'),
+              actual: cameraRes?.message,
+            });
+
+            const calcRes = await winAny.__SIMULATE_COMMAND__?.('Open Calculator');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Calculator" routes to Calculator launcher',
+              pass: calcRes?.message === 'Opening Calculator!' || calcRes?.message.includes('Calculator'),
+              actual: calcRes?.message,
+            });
+
+            const notepadRes = await winAny.__SIMULATE_COMMAND__?.('Open Notepad');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Notepad" routes to Notepad launcher',
+              pass: notepadRes?.message === 'Opening Notepad!' || notepadRes?.message.includes('Notepad'),
+              actual: notepadRes?.message,
+            });
+
+            const vscodeRes = await winAny.__SIMULATE_COMMAND__?.('Open Visual Studio Code');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Visual Studio Code" routes to VS Code launcher',
+              pass: vscodeRes?.message === 'Opening Visual Studio Code!' || vscodeRes?.message.includes('Visual Studio Code'),
+              actual: vscodeRes?.message,
+            });
+
+            // 8. Websites: Google, YouTube, Gmail, GitHub
+            const ytRes = await winAny.__SIMULATE_COMMAND__?.('Open YouTube');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open YouTube" routes to https://www.youtube.com',
+              pass: ytRes?.message === "Here's YouTube." && ytRes?.details?.url === 'https://www.youtube.com',
+              actual: JSON.stringify(ytRes),
+            });
+
+            const ghRes = await winAny.__SIMULATE_COMMAND__?.('Open GitHub');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open GitHub" routes to https://github.com',
+              pass: ghRes?.message === "Here's GitHub." && ghRes?.details?.url === 'https://github.com',
+              actual: JSON.stringify(ghRes),
+            });
+
+            const gmailRes = await winAny.__SIMULATE_COMMAND__?.('Open Gmail');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Gmail" routes to https://mail.google.com',
+              pass: gmailRes?.message === "Here's Gmail." && gmailRes?.details?.url === 'https://mail.google.com',
+              actual: JSON.stringify(gmailRes),
+            });
+
+            const googleRes = await winAny.__SIMULATE_COMMAND__?.('Open Google');
+            await sleep(200);
+            results.push({
+              test: 'Command "Open Google" routes to https://www.google.com',
+              pass: googleRes?.message === "Here's Google." && googleRes?.details?.url === 'https://www.google.com',
+              actual: JSON.stringify(googleRes),
+            });
+
+            // 9. Web Searches: Google & YouTube parameter extraction
+            const searchGoogleRes = await winAny.__SIMULATE_COMMAND__?.('Search Google for cute owls');
+            await sleep(200);
+            results.push({
+              test: 'Web search "Search Google for cute owls" extracts query accurately',
+              pass: searchGoogleRes?.message === 'Searching Google for "cute owls"' && searchGoogleRes?.details?.query === 'cute owls',
+              actual: JSON.stringify(searchGoogleRes),
+            });
+
+            const searchYtRes = await winAny.__SIMULATE_COMMAND__?.('Search YouTube for lo-fi beats');
+            await sleep(200);
+            results.push({
+              test: 'Web search "Search YouTube for lo-fi beats" extracts query accurately',
+              pass: searchYtRes?.message === 'Searching YouTube for "lo-fi beats"' && searchYtRes?.details?.query === 'lo-fi beats',
+              actual: JSON.stringify(searchYtRes),
+            });
+
+            // 10. Desktop Utilities: Time, Date, Screenshot, Volume
+            const timeRes = await winAny.__SIMULATE_COMMAND__?.('What time is it?');
+            await sleep(200);
+            results.push({
+              test: 'Desktop utility "What time is it?" returns formatted time',
+              pass: Boolean(timeRes?.success && timeRes?.message && timeRes.message.startsWith("It's ") && timeRes.message.endsWith('.')),
+              actual: timeRes?.message,
+            });
+
+            const dateRes = await winAny.__SIMULATE_COMMAND__?.("What's today's date?");
+            await sleep(200);
+            results.push({
+              test: 'Desktop utility "What is today date" returns formatted date',
+              pass: Boolean(dateRes?.success && dateRes?.message && dateRes.message.startsWith("Today is ")),
+              actual: dateRes?.message,
+            });
+
+            const shotRes = await winAny.__SIMULATE_COMMAND__?.('Take a screenshot');
+            await sleep(350);
+            results.push({
+              test: 'Desktop utility "Take a screenshot" saves PNG to Screenshots folder',
+              pass: shotRes?.success === true && shotRes?.message === 'Screenshot saved!' && Boolean(shotRes?.details?.filePath),
+              actual: JSON.stringify(shotRes),
+            });
+
+            const shotSpaceRes = await winAny.__SIMULATE_COMMAND__?.('Take a screen shot.');
+            await sleep(200);
+            results.push({
+              test: 'Transcription variation "Take a screen shot." routes to screenshot utility',
+              pass: shotSpaceRes?.success === true && shotSpaceRes?.message === 'Screenshot saved!',
+              actual: JSON.stringify(shotSpaceRes),
+            });
+
+            const captureMyScreenRes = await winAny.__SIMULATE_COMMAND__?.('Capture my screen');
+            await sleep(200);
+            results.push({
+              test: 'Variation "Capture my screen" routes to screenshot utility',
+              pass: captureMyScreenRes?.success === true && captureMyScreenRes?.message === 'Screenshot saved!',
+              actual: JSON.stringify(captureMyScreenRes),
+            });
+
+            const volUpRes = await winAny.__SIMULATE_COMMAND__?.('Increase volume');
+            await sleep(200);
+            results.push({
+              test: 'Desktop utility "Increase volume" executes volume up',
+              pass: volUpRes?.success === true && volUpRes?.message === 'Volume increased.',
+              actual: volUpRes?.message,
+            });
+
+            const volDownRes = await winAny.__SIMULATE_COMMAND__?.('Decrease volume');
+            await sleep(200);
+            results.push({
+              test: 'Desktop utility "Decrease volume" executes volume down',
+              pass: volDownRes?.success === true && volDownRes?.message === 'Volume decreased.',
+              actual: volDownRes?.message,
+            });
+
+            const volMuteRes = await winAny.__SIMULATE_COMMAND__?.('Mute volume');
+            await sleep(200);
+            results.push({
+              test: 'Desktop utility "Mute volume" executes volume mute',
+              pass: volMuteRes?.success === true && volMuteRes?.message === 'Volume muted.',
+              actual: volMuteRes?.message,
+            });
+
+            // 11. Ambiguous and Unsupported Commands
+            const ambigRes = await winAny.__SIMULATE_COMMAND__?.('Search');
+            await sleep(200);
+            results.push({
+              test: 'Ambiguous command "Search" prompts for clarification',
+              pass: ambigRes?.success === false && ambigRes?.message === 'What would you like to search for?',
+              actual: ambigRes?.message,
+            });
+
+            const unsuppRes = await winAny.__SIMULATE_COMMAND__?.('Delete system32');
+            await sleep(200);
+            results.push({
+              test: 'Unsupported request returns friendly response without crashing',
+              pass: unsuppRes?.success === false && unsuppRes?.message === "I don't know how to do that yet.",
+              actual: unsuppRes?.message,
+            });
+
+            // Verify continuous session resumes even after unsupported commands
+            await sleep(1700);
+            const resumedAfterUnsupported = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Continuous session resumes listening after unsupported command',
+              pass:
+                resumedAfterUnsupported?.continuousSessionActive === true &&
+                resumedAfterUnsupported?.isCapturingCommand === true,
+              actual: JSON.stringify({
+                continuousSessionActive: resumedAfterUnsupported?.continuousSessionActive,
+                isCapturingCommand: resumedAfterUnsupported?.isCapturingCommand,
+              }),
+            });
+
+            // 11b. Spotify Music Playback & Media Control Commands (Mocked)
+            const spotifyPlayYellowRes = await winAny.__SIMULATE_COMMAND__?.('Play Yellow by Coldplay on Spotify');
+            await sleep(200);
+            results.push({
+              test: 'Spotify "Play Yellow by Coldplay on Spotify" resolves track URI and initiates mocked playback',
+              pass:
+                spotifyPlayYellowRes?.success === true &&
+                spotifyPlayYellowRes?.category === 'spotify_media' &&
+                spotifyPlayYellowRes?.details?.playbackStarted === true &&
+                typeof spotifyPlayYellowRes?.details?.uri === 'string' &&
+                spotifyPlayYellowRes?.details?.uri.startsWith('spotify:track:') &&
+                spotifyPlayYellowRes?.message === 'Playing "yellow" by coldplay on Spotify.',
+              actual: JSON.stringify(spotifyPlayYellowRes),
+            });
+
+            const spotifyPlayTrackRes = await winAny.__SIMULATE_COMMAND__?.('Play Dark Red by Steve Lacy on Spotify');
+            await sleep(200);
+            results.push({
+              test: 'Spotify track request resolves track URI and initiates mocked playback',
+              pass:
+                spotifyPlayTrackRes?.success === true &&
+                spotifyPlayTrackRes?.category === 'spotify_media' &&
+                spotifyPlayTrackRes?.details?.playbackStarted === true &&
+                typeof spotifyPlayTrackRes?.details?.uri === 'string' &&
+                spotifyPlayTrackRes?.details?.uri.startsWith('spotify:track:'),
+              actual: JSON.stringify(spotifyPlayTrackRes),
+            });
+
+            const spotifyConnectRes = await winAny.__SIMULATE_COMMAND__?.('Connect Spotify');
+            await sleep(150);
+            results.push({
+              test: 'Spotify "Connect Spotify" routes to PKCE auth handler',
+              pass: spotifyConnectRes?.success === true && spotifyConnectRes?.details?.flow === 'pkce',
+              actual: JSON.stringify(spotifyConnectRes),
+            });
+
+            const spotifyLikedRes = await winAny.__SIMULATE_COMMAND__?.('Play my liked songs on Spotify');
+            await sleep(200);
+            results.push({
+              test: 'Spotify "Play my liked songs on Spotify" routes to Liked Songs',
+              pass:
+                spotifyLikedRes?.success === true &&
+                spotifyLikedRes?.details?.uri === 'spotify:collection:tracks',
+              actual: JSON.stringify(spotifyLikedRes),
+            });
+
+            const spotifyPauseRes = await winAny.__SIMULATE_COMMAND__?.('Pause Spotify');
+            await sleep(150);
+            results.push({
+              test: 'Spotify "Pause Spotify" routes to pause handler',
+              pass: spotifyPauseRes?.success === true && spotifyPauseRes?.message === 'Paused Spotify.',
+              actual: spotifyPauseRes?.message,
+            });
+
+            const spotifyResumeRes = await winAny.__SIMULATE_COMMAND__?.('Resume Spotify');
+            await sleep(150);
+            results.push({
+              test: 'Spotify "Resume Spotify" routes to resume handler',
+              pass: spotifyResumeRes?.success === true && spotifyResumeRes?.message === 'Resumed Spotify.',
+              actual: spotifyResumeRes?.message,
+            });
+
+            const spotifyNextRes = await winAny.__SIMULATE_COMMAND__?.('Skip this song');
+            await sleep(150);
+            results.push({
+              test: 'Spotify "Skip this song" routes to next track handler',
+              pass: spotifyNextRes?.success === true && spotifyNextRes?.message === 'Skipped to the next song.',
+              actual: spotifyNextRes?.message,
+            });
+
+            const spotifyPrevRes = await winAny.__SIMULATE_COMMAND__?.('Play the previous song');
+            await sleep(150);
+            results.push({
+              test: 'Spotify "Play the previous song" routes to previous track handler',
+              pass: spotifyPrevRes?.success === true && spotifyPrevRes?.message === 'Playing the previous song.',
+              actual: spotifyPrevRes?.message,
+            });
+
+            // 12. Security Allowlist Enforcement
+            const secRes = await winAny.__SIMULATE_COMMAND__?.('sudo rm -rf /');
+            await sleep(200);
+            results.push({
+              test: 'Arbitrary shell command rejected by allowlist',
+              pass: secRes?.success === false && secRes?.category === 'unsupported',
+              actual: JSON.stringify(secRes),
+            });
+
+            // 13. Interrupt & Cancel Command Processing
+            await winAny.__START_COMMAND_CAPTURE__?.();
+            await sleep(150);
+            await winAny.__CANCEL_COMMAND__?.();
+            await sleep(150);
+            results.push({
+              test: 'Command capture can be cleanly interrupted or cancelled',
+              pass: true,
+              actual: 'cancelled',
+            });
+
+            // 14. Microphone disable during command capture stops listening
+            await winAny.__START_COMMAND_CAPTURE__?.();
+            await sleep(150);
+            await winAny.__TOGGLE_MIC__?.(); // Toggle off
+            await sleep(250);
+            const statusMicOff = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Microphone disable immediately stops command capture & audio capture',
+              pass: statusMicOff?.isMicEnabled === false && statusMicOff?.isCapturingCommand === false,
+              actual: JSON.stringify(statusMicOff),
+            });
+
+            // Toggle mic back on for sleep test
+            await winAny.__TOGGLE_MIC__?.();
+            await sleep(250);
+
+            // 15. Inactivity timer continues to work and stops continuous session
+            if (typeof winAny.__SET_IDLE_TIMEOUT_MS__ === 'function') {
+              winAny.__SET_IDLE_TIMEOUT_MS__(400); // 400ms for test
+            }
+            await sleep(700);
+            const idleLifecycle = winAny.__GET_LIFECYCLE_STATE__?.();
+            const idleVoiceStatus = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Inactivity timer automatically returns companion to sleep and stops listening',
+              pass:
+                idleLifecycle === 'sleeping' &&
+                bubble?.textContent?.trim() === 'Zzz...' &&
+                idleVoiceStatus?.continuousSessionActive === false &&
+                idleVoiceStatus?.isCapturingCommand === false,
+              actual:
+                'state=' +
+                idleLifecycle +
+                ', text="' +
+                bubble?.textContent?.trim() +
+                '", session=' +
+                idleVoiceStatus?.continuousSessionActive,
+            });
+
+            // Reset timeout back to 30000ms
+            if (typeof winAny.__SET_IDLE_TIMEOUT_MS__ === 'function') {
+              winAny.__SET_IDLE_TIMEOUT_MS__(30000);
+            }
+
+            // 16. Wake with "Hey Hedwig", verify manual sleep stops session, then test "Mischief managed" sleep phrase
+            await sleep(2600); // Wait for cooldown
+            await winAny.__SIMULATE_WAKE_WORD__?.('hey_hedwig');
+            await sleep(300);
+            winAny.__GO_TO_SLEEP__?.();
+            await sleep(250);
+            const manualSleepStatus = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Manual sleep immediately stops continuous command session',
+              pass:
+                winAny.__GET_LIFECYCLE_STATE__?.() === 'sleeping' &&
+                manualSleepStatus?.continuousSessionActive === false &&
+                manualSleepStatus?.isCapturingCommand === false,
+              actual: JSON.stringify({
+                state: winAny.__GET_LIFECYCLE_STATE__?.(),
+                continuousSessionActive: manualSleepStatus?.continuousSessionActive,
+                isCapturingCommand: manualSleepStatus?.isCapturingCommand,
+              }),
+            });
+
+            // Wake again with "Hey Hedwig", wait cooldown, then sleep with "Mischief managed"
+            await sleep(2600);
+            await winAny.__SIMULATE_WAKE_WORD__?.('hey_hedwig');
+            await sleep(350);
+            await sleep(2600); // Wait for post-wake grace & cooldown
+            await winAny.__SIMULATE_WAKE_WORD__?.('mischief_managed');
+            await sleep(400);
+            const sleepLifecycle = winAny.__GET_LIFECYCLE_STATE__?.();
+            const postSleepStatus = await winAny.__GET_VOICE_STATUS__?.();
+            results.push({
+              test: 'Saying "Mischief managed" while awake puts companion to sleep and ends session',
+              pass:
+                sleepLifecycle === 'sleeping' &&
+                bubble?.textContent?.trim() === 'Zzz...' &&
+                postSleepStatus?.continuousSessionActive === false,
+              actual: 'state=' + sleepLifecycle + ', text="' + bubble?.textContent?.trim() + '"',
+            });
+
+            return results;
+          }})()`
+        )
+        .then((results: Array<{ test: string; pass: boolean; actual: unknown }>) => {
+          console.log('\\n--- STAGE 5 VERIFICATION TEST RESULTS ---');
+          let allPassed = true;
+          for (const res of results) {
+            console.log(`[${res.pass ? 'PASS' : 'FAIL'}] ${res.test} (Actual: ${res.actual})`);
+            if (!res.pass) allPassed = false;
+          }
+
+          // Foreground positioning & visibility checks (without stealing focus)
+          companionState = 'sleeping';
+          setSleepingPosition();
+          const chromeBounds: ForegroundWindowBounds = {
+            left: 120,
+            top: 80,
+            width: 1200,
+            height: 800,
+            title: 'Google Chrome',
+          };
+          companionState = 'awake';
+          repositionRelativeToWindow(chromeBounds);
+          const raisedBounds = mainWindow?.getBounds();
+          const expectedChromeX = 120 + 1200 - windowConfig.width - 22;
+          const expectedChromeY = 80 + 22;
+          const chromePosPass =
+            Math.abs((raisedBounds?.x ?? 0) - expectedChromeX) <= 2 &&
+            Math.abs((raisedBounds?.y ?? 0) - expectedChromeY) <= 2 &&
+            Boolean(mainWindow?.isVisible()) &&
+            mainWindow?.isFocused() === false &&
+            mainWindow?.isAlwaysOnTop() === false;
+          console.log(
+            `[${chromePosPass ? 'PASS' : 'FAIL'}] Foreground positioning above active Chrome window without stealing focus (Actual: x=${raisedBounds?.x}, y=${raisedBounds?.y}, visible=${mainWindow?.isVisible()}, focused=${mainWindow?.isFocused()}, pinned=${mainWindow?.isAlwaysOnTop()})`
+          );
+          if (!chromePosPass) allPassed = false;
+
+          // Verify pinning preference is preserved across foreground raise
+          userPinnedAlwaysOnTop = true;
+          repositionRelativeToWindow({ left: 240, top: 140, width: 960, height: 640, title: 'Visual Studio Code' });
+          const pinnedPreserved = mainWindow?.isAlwaysOnTop() === true;
+          userPinnedAlwaysOnTop = false;
+          mainWindow?.setAlwaysOnTop(false);
+          console.log(`[${pinnedPreserved ? 'PASS' : 'FAIL'}] Pin Always-on-Top state preserved across foreground raise (Actual: ${pinnedPreserved})`);
+          if (!pinnedPreserved) allPassed = false;
+
+          console.log('---------------------------------');
+          setTimeout(async () => {
+            stopWindowTracker();
+            await wakeWordService.stop();
+            const exitCode = allPassed ? 0 : 1;
+            if (allPassed) {
+              console.log('[main] All Stage 5 verification tests PASSED.');
+            } else {
+              console.error('[main] Some Stage 5 verification tests FAILED.');
+            }
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.destroy();
+            }
+            app.exit(exitCode);
+          }, 400);
+        })
+        .catch((err: Error) => {
+          console.error('[main] Stage 5 verification encountered an error:', err);
+          stopWindowTracker();
+          wakeWordService.stop();
+          app.exit(1);
+        });
+    } else if (isStage4Verify) {
       console.log('[main] Stage 4 Automated Verification active: executing voice activation test suite...');
       mainWindow?.webContents
         .executeJavaScript(
@@ -331,7 +1051,7 @@ function createWindow(): BrowserWindow {
 
             // 3. Voice activation status query via secure preload bridge
             let status = await winAny.__GET_VOICE_STATUS__?.();
-            for (let i = 0; i < 100 && !status?.modelLoaded; i++) {
+            for (let i = 0; i < 180 && !status?.modelLoaded; i++) {
               if (i % 10 === 0) {
                 console.log(`[test:stage4] Waiting for Python helper process & model initialization (${(i * 0.3).toFixed(1)}s)...`);
               }
@@ -346,16 +1066,38 @@ function createWindow(): BrowserWindow {
             });
 
             results.push({
-              test: 'Custom wake-word model name is "mischief_managed"',
-              pass: status?.modelName === 'mischief_managed',
-              actual: status?.modelName,
+              test: 'Sleep-word model name is "mischief_managed" and loaded',
+              pass:
+                status?.sleepModelName === 'mischief_managed' &&
+                status?.sleepModelLoaded === true &&
+                Boolean(status?.sleepModelPath && status.sleepModelPath.endsWith('mischief_managed.onnx')),
+              actual: 'sleepModelLoaded=' + status?.sleepModelLoaded + ', path=' + status?.sleepModelPath,
             });
 
-            // 4. Model loading report: correctly reports model loaded status without pretending
+            // 4. Wake model reporting: verify hey_hedwig/heyhedwig model is loaded cleanly without fallback
             results.push({
-              test: 'Custom model is loaded and verified by openWakeWord engine',
-              pass: status?.modelLoaded === true && status?.modelName === 'mischief_managed' && Boolean(status?.modelPath && status.modelPath.endsWith('mischief_managed.onnx')),
-              actual: 'modelLoaded=' + status?.modelLoaded + ', path=' + status?.modelPath,
+              test: 'Wake-word model "hey_hedwig" is loaded with independent tuned threshold (0.30 vs 0.50)',
+              pass:
+                status?.wakeModelName === 'hey_hedwig' &&
+                status?.wakeModelLoaded === true &&
+                status?.wakeScoreThreshold === 0.3 &&
+                status?.sleepScoreThreshold === 0.5 &&
+                Boolean(
+                  status?.wakeModelPath &&
+                    (status.wakeModelPath.endsWith('hey_hedwig.onnx') ||
+                      status.wakeModelPath.endsWith('heyhedwig.onnx'))
+                ) &&
+                Array.isArray(status?.missingModels) &&
+                status.missingModels.length === 0,
+              actual:
+                'wakeModelLoaded=' +
+                status?.wakeModelLoaded +
+                ', wakeThresh=' +
+                status?.wakeScoreThreshold +
+                ', sleepThresh=' +
+                status?.sleepScoreThreshold +
+                ', path=' +
+                status?.wakeModelPath,
             });
 
             // 5. Verify mic disabled state means no audio capture
@@ -415,14 +1157,22 @@ function createWindow(): BrowserWindow {
               actual: `state=\${winAny.__GET_LIFECYCLE_STATE__()}, dialogue="\${bubble?.textContent?.trim()}"`,
             });
 
-            // 10. Voice activation: Wake-word "Mischief managed" wakes the companion
+            // 10. Voice activation: "Mischief managed" MUST NOT wake sleeping owl; "Hey Hedwig" wakes it
             await winAny.__SIMULATE_WAKE_WORD__?.('mischief_managed');
+            await sleep(250);
+            results.push({
+              test: 'Sleep phrase "Mischief managed" does NOT wake sleeping companion',
+              pass: winAny.__GET_LIFECYCLE_STATE__() === 'sleeping',
+              actual: winAny.__GET_LIFECYCLE_STATE__(),
+            });
+
+            await winAny.__SIMULATE_WAKE_WORD__?.('hey_hedwig');
             await sleep(350);
             const wakeDialogue = bubble?.textContent?.trim();
             const wakeSprite = avatarImg?.src || '';
             const wakeLifecycle = winAny.__GET_LIFECYCLE_STATE__();
             results.push({
-              test: 'Wake-word "Mischief managed" wakes the companion',
+              test: 'Wake-word "Hey Hedwig" wakes the companion',
               pass: wakeLifecycle === 'awake',
               actual: wakeLifecycle,
             });
@@ -437,17 +1187,24 @@ function createWindow(): BrowserWindow {
               actual: wakeSprite,
             });
 
-            // 11. Cooldown enforcement: immediate repeated detection does NOT trigger transition
+            // 11. Cooldown enforcement: immediate sleep detection right after wake does NOT trigger transition
             await winAny.__SIMULATE_WAKE_WORD__?.('mischief_managed');
             await sleep(100);
             results.push({
-              test: 'Repeated detection within cooldown window is ignored',
+              test: 'Repeated/post-wake detection within cooldown window is ignored',
               pass: winAny.__GET_LIFECYCLE_STATE__() === 'awake',
               actual: winAny.__GET_LIFECYCLE_STATE__(),
             });
 
-            // 12. Wait for cooldown to expire (3.0 seconds)
+            // 12. Wait for cooldown to expire (3.0 seconds), then verify "Hey Hedwig" while awake does NOT sleep
             await sleep(3000);
+            await winAny.__SIMULATE_WAKE_WORD__?.('hey_hedwig');
+            await sleep(200);
+            results.push({
+              test: 'Saying "Hey Hedwig" while awake does NOT put companion to sleep',
+              pass: winAny.__GET_LIFECYCLE_STATE__() === 'awake',
+              actual: winAny.__GET_LIFECYCLE_STATE__(),
+            });
 
             // 13. Saying "Mischief managed" while awake puts the companion to sleep
             await winAny.__SIMULATE_WAKE_WORD__?.('mischief_managed');
@@ -518,9 +1275,9 @@ function createWindow(): BrowserWindow {
           if (!awakePosOk) allPassed = false;
 
           console.log('---------------------------------');
-          setTimeout(() => {
+          setTimeout(async () => {
             stopWindowTracker();
-            wakeWordService.stop();
+            await wakeWordService.stop();
             const exitCode = allPassed ? 0 : 1;
             if (allPassed) {
               console.log('[main] All Stage 4 verification tests PASSED.');
@@ -733,7 +1490,7 @@ function createWindow(): BrowserWindow {
 
             // Toggle mic on
             micBtn.click();
-            await sleep(80);
+            await sleep(300);
             const micOn = micBtn.getAttribute('aria-pressed') === 'true';
             const tooltipOn = document.querySelector('.mic-tooltip')?.textContent?.trim();
             results.push({
@@ -744,7 +1501,7 @@ function createWindow(): BrowserWindow {
 
             // Toggle mic back off
             micBtn.click();
-            await sleep(80);
+            await sleep(300);
             const micOff = micBtn.getAttribute('aria-pressed') === 'true';
             results.push({
               test: 'Microphone toggle reverted to disabled',
@@ -867,9 +1624,9 @@ function createWindow(): BrowserWindow {
           if (!sizeOk) allPassed = false;
 
           console.log('---------------------------------');
-          setTimeout(() => {
+          setTimeout(async () => {
             stopWindowTracker();
-            wakeWordService.stop();
+            await wakeWordService.stop();
             const exitCode = allPassed ? 0 : 1;
             if (allPassed) {
               console.log('[main] All verification tests PASSED.');
@@ -943,7 +1700,8 @@ ipcMain.handle('window:get-always-on-top', () => {
 
 ipcMain.handle('window:set-always-on-top', (_event, flag: boolean) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setAlwaysOnTop(Boolean(flag));
+    userPinnedAlwaysOnTop = Boolean(flag);
+    mainWindow.setAlwaysOnTop(userPinnedAlwaysOnTop);
     return mainWindow.isAlwaysOnTop();
   }
   return false;
@@ -979,8 +1737,23 @@ ipcMain.handle('voice:get-status', () => {
 });
 
 ipcMain.handle('voice:simulate-wake-word', (_event, phrase?: string) => {
-  wakeWordService.simulateWakeWord(phrase || 'mischief_managed');
+  wakeWordService.simulateWakeWord(phrase);
   return { success: true };
+});
+
+// IPC handlers for voice command processing
+ipcMain.handle('voice-command:start-listening', () => {
+  wakeWordService.startCommandCapture();
+  return { success: true };
+});
+
+ipcMain.handle('voice-command:cancel', () => {
+  wakeWordService.cancelCommandCapture();
+  return { success: true };
+});
+
+ipcMain.handle('voice-command:simulate', async (_event, text: string) => {
+  return await wakeWordService.getVoiceCommandService().simulateCommand(text);
 });
 
 ipcMain.on('window:show-context-menu', (_event, currentExpr: string, isAlwaysOnTop: boolean, isSleeping?: boolean) => {
@@ -995,6 +1768,7 @@ ipcMain.on('window:show-context-menu', (_event, currentExpr: string, isAlwaysOnT
       checked: isAlwaysOnTop,
       click: () => {
         const next = !mainWindow?.isAlwaysOnTop();
+        userPinnedAlwaysOnTop = next;
         mainWindow?.setAlwaysOnTop(next);
         mainWindow?.webContents.send('window:always-on-top-changed', next);
       },

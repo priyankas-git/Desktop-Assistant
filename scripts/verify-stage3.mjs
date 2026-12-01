@@ -1,28 +1,7 @@
-import { spawn } from 'child_process';
-import electronPath from 'electron';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { runStageVerification } from './verify-runner.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const projectRoot = path.resolve(__dirname, '..');
-
-console.log('[test:stage3] Launching Electron with STAGE3_VERIFY=true...');
-
-const child = spawn(electronPath, ['.'], {
-  cwd: projectRoot,
-  stdio: 'inherit',
-  env: {
-    ...process.env,
-    STAGE3_VERIFY: 'true',
-  },
-});
-
-child.on('exit', (code) => {
-  console.log(`[test:stage3] Verification process exited with code ${code}`);
-  process.exit(code ?? 0);
-});
-
-child.on('close', (code) => {
-  process.exit(code ?? 0);
+runStageVerification({
+  label: 'test:stage3',
+  stageFlag: 'STAGE3_VERIFY',
+  exitLabel: 'Verification process',
 });

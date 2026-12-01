@@ -48,65 +48,68 @@ def run_tests():
     print(f"  ✓ models/wake_words directory verified at {model_dir}")
     print(f"  ✓ models/wake_words/README.md documentation verified")
 
+    wake_model_path = None
+    for candidate in ("hey_hedwig.onnx", "heyhedwig.onnx"):
+        p = os.path.join(model_dir, candidate)
+        if os.path.isfile(p):
+            wake_model_path = p
+            break
+    has_wake_model = wake_model_path is not None
+
     custom_model_path = os.path.join(model_dir, "mischief_managed.onnx")
     has_custom_model = os.path.isfile(custom_model_path)
-    print(f"  • Custom model 'mischief_managed.onnx' present: {has_custom_model}")
-    if has_custom_model:
-        file_size = os.path.getsize(custom_model_path)
-        print(f"  ✓ Custom model file size: {file_size} bytes")
-        assert file_size > 0, "Model file size must be greater than 0"
 
-        # 2b. ONNX tensor validation using onnxruntime
-        print("\n[Test 2b] Verifying ONNX input/output tensor compatibility...")
-        try:
-            import onnxruntime as ort
-            sess = ort.InferenceSession(custom_model_path)
-            inputs = sess.get_inputs()
-            outputs = sess.get_outputs()
-            print(f"  • Input tensor count: {len(inputs)}")
-            for inp in inputs:
-                print(f"    - Input: name='{inp.name}', shape={inp.shape}, type='{inp.type}'")
-            print(f"  • Output tensor count: {len(outputs)}")
-            for out in outputs:
-                print(f"    - Output: name='{out.name}', shape={out.shape}, type='{out.type}'")
+    print(f"  • Custom wake model ('hey_hedwig.onnx' / 'heyhedwig.onnx') present: {has_wake_model} ({wake_model_path})")
+    print(f"  • Custom sleep model 'mischief_managed.onnx' present: {has_custom_model}")
+    assert has_wake_model, "Expected hey_hedwig.onnx or heyhedwig.onnx in models/wake_words/"
+    assert has_custom_model, "Expected mischief_managed.onnx in models/wake_words/"
 
-            assert len(inputs) == 1, f"Expected 1 input tensor, got {len(inputs)}"
-            assert inputs[0].type == "tensor(float)", f"Expected tensor(float), got {inputs[0].type}"
-            assert len(outputs) == 1, f"Expected 1 output tensor, got {len(outputs)}"
-            assert outputs[0].type == "tensor(float)", f"Expected tensor(float), got {outputs[0].type}"
-            print("  ✓ ONNX input/output tensor specifications confirmed compatible")
-        except Exception as e:
-            print(f"  ⚠ ONNX tensor check warning: {e}")
+    for label, mpath in (("wake", wake_model_path), ("sleep", custom_model_path)):
+        file_size = os.path.getsize(mpath)
+        print(f"  ✓ {label} model file size ({os.path.basename(mpath)}): {file_size} bytes")
+        assert file_size > 0, f"{label} model file size must be greater than 0"
 
-        # 2c. openWakeWord model loading and registration
-        print("\n[Test 2c] Verifying openWakeWord model registration...")
-        try:
-            import openwakeword
-            oww_test = openwakeword.Model(
-                wakeword_models=[custom_model_path],
-                inference_framework="onnx"
-            )
-            registered_keys = list(oww_test.models.keys())
-            print(f"  • Registered openWakeWord model keys: {registered_keys}")
-            assert "mischief_managed" in registered_keys, f"Expected 'mischief_managed' in {registered_keys}"
-            print("  ✓ Model registered and loaded as 'mischief_managed'")
+    # 2b. ONNX tensor validation using onnxruntime for BOTH models
+    print("\n[Test 2b] Verifying ONNX input/output tensor compatibility for both models...")
+    import onnxruntime as ort
+    for label, mpath in (("wake", wake_model_path), ("sleep", custom_model_path)):
+        sess = ort.InferenceSession(mpath)
+        inputs = sess.get_inputs()
+        outputs = sess.get_outputs()
+        print(f"  • {label} model ({os.path.basename(mpath)}): inputs={[(i.name, i.shape, i.type) for i in inputs]}, outputs={[(o.name, o.shape, o.type) for o in outputs]}")
+        assert len(inputs) == 1, f"Expected 1 input tensor for {label}, got {len(inputs)}"
+        assert inputs[0].type == "tensor(float)", f"Expected tensor(float), got {inputs[0].type}"
+        assert len(outputs) == 1, f"Expected 1 output tensor for {label}, got {len(outputs)}"
+        assert outputs[0].type == "tensor(float)", f"Expected tensor(float), got {outputs[0].type}"
+    print("  ✓ ONNX input/output tensor specifications confirmed compatible for both models")
 
-            # 2d. Synthetic PCM inference check
-            print("\n[Test 2d] Verifying inference on synthetic PCM chunks...")
-            zero_chunk = np.zeros(1280, dtype=np.int16)
-            preds_zero = oww_test.predict(zero_chunk)
-            assert "mischief_managed" in preds_zero, "Expected 'mischief_managed' in predictions"
-            zero_score = float(preds_zero["mischief_managed"])
-            print(f"  ✓ Prediction on silence: score={zero_score:.6f}")
+    # 2c. openWakeWord dual-model loading and registration
+    print("\n[Test 2c] Verifying openWakeWord dual-model registration...")
+    import openwakeword
+    oww_test = openwakeword.Model(
+        wakeword_models=[wake_model_path, custom_model_path],
+        inference_framework="onnx"
+    )
+    registered_keys = list(oww_test.models.keys())
+    print(f"  • Registered openWakeWord model keys: {registered_keys}")
+    wake_key = next((k for k in registered_keys if k.lower().replace("_", "") == "heyhedwig"), None)
+    assert wake_key is not None, f"Expected wake key matching 'heyhedwig' in {registered_keys}"
+    assert "mischief_managed" in registered_keys, f"Expected 'mischief_managed' in {registered_keys}"
+    print(f"  ✓ Both models registered and loaded: wake='{wake_key}', sleep='mischief_managed'")
 
-            noise_chunk = (np.random.randn(1280) * 500).astype(np.int16)
-            preds_noise = oww_test.predict(noise_chunk)
-            noise_score = float(preds_noise["mischief_managed"])
-            print(f"  ✓ Prediction on synthetic noise: score={noise_score:.6f}")
-        except Exception as e:
-            print(f"  ⚠ openWakeWord direct test warning: {e}")
-    else:
-        print("    (Notice: Custom model is not installed. Application will report model_loaded=False without substituting unrelated words)")
+    # 2d. Synthetic PCM inference check & latency measurement for BOTH models
+    print("\n[Test 2d] Verifying inference & latency on synthetic PCM chunks for both models...")
+    zero_chunk = np.zeros(1280, dtype=np.int16)
+    preds_zero = oww_test.predict(zero_chunk)
+    assert wake_key in preds_zero and "mischief_managed" in preds_zero, f"Missing keys in {preds_zero}"
+    print(f"  ✓ Prediction on silence: {wake_key}={float(preds_zero[wake_key]):.6f}, mischief_managed={float(preds_zero['mischief_managed']):.6f}")
+
+    noise_chunk = (np.random.randn(1280) * 500).astype(np.int16)
+    t_inf0 = time.perf_counter()
+    preds_noise = oww_test.predict(noise_chunk)
+    single_inf_ms = (time.perf_counter() - t_inf0) * 1000.0
+    print(f"  ✓ Prediction on synthetic noise: {wake_key}={float(preds_noise[wake_key]):.6f}, mischief_managed={float(preds_noise['mischief_managed']):.6f} ({single_inf_ms:.2f}ms/chunk)")
+    assert single_inf_ms < 80.0, f"Single dual-model inference chunk should stay well below 80ms frame budget, got {single_inf_ms:.2f}ms"
 
     # 3. Audio chunk specification verification
     print("\n[Test 3] Verifying 16kHz 16-bit PCM chunk specifications...")
@@ -137,12 +140,25 @@ def run_tests():
         # Read initial 'ready' event
         ready_line = proc.stdout.readline()
         ready_event = json.loads(ready_line)
-        print(f"  ✓ Received 'ready' event: type={ready_event.get('type')}, model_name={ready_event.get('model_name')}, model_loaded={ready_event.get('model_loaded')}")
+        print(
+            f"  ✓ Received 'ready' event: type={ready_event.get('type')}, "
+            f"wake_model={ready_event.get('wake_model_name')}(loaded={ready_event.get('wake_model_loaded')}), "
+            f"sleep_model={ready_event.get('sleep_model_name')}(loaded={ready_event.get('sleep_model_loaded')})"
+        )
         assert ready_event.get("type") == "ready"
-        assert ready_event.get("model_name") == "mischief_managed"
-        if has_custom_model:
-            assert ready_event.get("model_loaded") is True, "Expected model_loaded=True when mischief_managed.onnx exists"
-            print(f"  ✓ Custom model loaded confirmed via IPC: {ready_event.get('model_path')}")
+        assert ready_event.get("wake_model_name") == "hey_hedwig"
+        assert ready_event.get("sleep_model_name") == "mischief_managed"
+        assert ready_event.get("wake_model_loaded") is True, "Expected wake_model_loaded=True"
+        assert ready_event.get("sleep_model_loaded") is True, "Expected sleep_model_loaded=True"
+        assert ready_event.get("model_loaded") is True
+        assert (ready_event.get("missing_models") or []) == [], f"Unexpected missing models: {ready_event.get('missing_models')}"
+        wake_thresh = ready_event.get("wake_score_threshold")
+        sleep_thresh = ready_event.get("sleep_score_threshold")
+        assert wake_thresh == 0.30, f"Expected tuned wake_score_threshold=0.30, got {wake_thresh}"
+        assert sleep_thresh == 0.50, f"Expected preserved sleep_score_threshold=0.50, got {sleep_thresh}"
+        print(f"  ✓ Separate tuned thresholds verified: wake={wake_thresh}, sleep={sleep_thresh}")
+        print(f"  ✓ Custom wake model loaded confirmed via IPC: {ready_event.get('wake_model_path')}")
+        print(f"  ✓ Custom sleep model loaded confirmed via IPC: {ready_event.get('sleep_model_path')}")
 
         # Test ping -> pong
         proc.stdin.write(json.dumps({"cmd": "ping"}) + "\n")
@@ -152,7 +168,25 @@ def run_tests():
         assert pong_event.get("type") == "pong"
         print("  ✓ Process responds to 'ping' with 'pong'")
 
-        # Test state change
+        # State-aware check: while sleeping, 'mischief_managed' MUST NOT wake
+        proc.stdin.write(json.dumps({"cmd": "simulate_wake", "wake_word": "mischief_managed"}) + "\n")
+        proc.stdin.flush()
+        ignored_sleep_line = proc.stdout.readline()
+        ignored_sleep_event = json.loads(ignored_sleep_line)
+        assert ignored_sleep_event.get("type") == "detection_ignored"
+        print("  ✓ State-aware guard: 'mischief_managed' ignored while sleeping")
+
+        # While sleeping, 'hey_hedwig' wakes
+        proc.stdin.write(json.dumps({"cmd": "simulate_wake", "wake_word": "hey_hedwig"}) + "\n")
+        proc.stdin.flush()
+        wake_det_line = proc.stdout.readline()
+        wake_det_event = json.loads(wake_det_line)
+        assert wake_det_event.get("type") == "detection"
+        assert wake_det_event.get("wake_word") == "hey_hedwig"
+        assert wake_det_event.get("role") == "wake"
+        print("  ✓ Wake phrase 'hey_hedwig' detected in sleeping state")
+
+        # Test state change to awake
         proc.stdin.write(json.dumps({"cmd": "set_state", "state": "awake"}) + "\n")
         proc.stdin.flush()
         state_line = proc.stdout.readline()
@@ -160,18 +194,36 @@ def run_tests():
         assert state_event.get("type") == "state_changed" and state_event.get("state") == "awake"
         print("  ✓ Process handled 'set_state' command to 'awake'")
 
-        # Test simulated detection
-        proc.stdin.write(json.dumps({"cmd": "simulate_wake"}) + "\n")
+        # While awake, 'hey_hedwig' MUST NOT sleep
+        proc.stdin.write(json.dumps({"cmd": "simulate_wake", "wake_word": "hey_hedwig"}) + "\n")
+        proc.stdin.flush()
+        ignored_awake_line = proc.stdout.readline()
+        ignored_awake_event = json.loads(ignored_awake_line)
+        assert ignored_awake_event.get("type") == "detection_ignored"
+        print("  ✓ State-aware guard: 'hey_hedwig' ignored while awake")
+
+        # Immediate 'mischief_managed' right after waking is suppressed by post-wake grace window
+        proc.stdin.write(json.dumps({"cmd": "simulate_wake", "wake_word": "mischief_managed"}) + "\n")
+        proc.stdin.flush()
+        grace_line = proc.stdout.readline()
+        grace_event = json.loads(grace_line)
+        assert grace_event.get("type") == "cooldown_active"
+        print("  ✓ Post-wake grace window prevents accidental immediate sleep bounce")
+
+        # Wait for post-wake grace window (2.6s) then test sleep phrase 'mischief_managed'
+        time.sleep(2.6)
+        proc.stdin.write(json.dumps({"cmd": "simulate_wake", "wake_word": "mischief_managed"}) + "\n")
         proc.stdin.flush()
         det_line = proc.stdout.readline()
         det_event = json.loads(det_line)
         assert det_event.get("type") == "detection"
         assert det_event.get("wake_word") == "mischief_managed"
+        assert det_event.get("role") == "sleep"
         assert det_event.get("simulated") is True
-        print(f"  ✓ Detection event emitted: wake_word='{det_event.get('wake_word')}', state='{det_event.get('state')}'")
+        print(f"  ✓ Sleep detection event emitted: wake_word='{det_event.get('wake_word')}', state='{det_event.get('state')}'")
 
         # Test cooldown: immediate second simulate_wake should be rejected by cooldown
-        proc.stdin.write(json.dumps({"cmd": "simulate_wake"}) + "\n")
+        proc.stdin.write(json.dumps({"cmd": "simulate_wake", "wake_word": "mischief_managed"}) + "\n")
         proc.stdin.flush()
         cooldown_line = proc.stdout.readline()
         cooldown_event = json.loads(cooldown_line)
@@ -201,9 +253,9 @@ def run_tests():
         if proc.poll() is None:
             proc.kill()
 
-    # 5. Actual Live Microphone Inference Test
-    print("\n[Test 5] Verifying actual live microphone capture & real ONNX model inference...")
-    if has_custom_model:
+    # 5. Actual Live Microphone Inference Test (both models)
+    print("\n[Test 5] Verifying actual live microphone capture & real ONNX dual-model inference...")
+    if has_wake_model and has_custom_model:
         try:
             import sounddevice as sd
             import openwakeword
@@ -211,12 +263,13 @@ def run_tests():
             print(f"  • Using input audio device: {dev.get('name', 'Default Microphone')}")
 
             oww_live = openwakeword.Model(
-                wakeword_models=[custom_model_path],
+                wakeword_models=[wake_model_path, custom_model_path],
                 inference_framework="onnx"
             )
 
             captured_chunks = []
-            scores = []
+            wake_scores = []
+            sleep_scores = []
             rms_levels = []
 
             def mic_callback(indata, frames, time_info, status):
@@ -224,8 +277,8 @@ def run_tests():
                 rms = float(np.sqrt(np.mean(chunk.astype(np.float32)**2)))
                 rms_levels.append(rms)
                 preds = oww_live.predict(chunk)
-                score = float(preds.get("mischief_managed", 0.0))
-                scores.append(score)
+                wake_scores.append(float(preds.get(wake_key, 0.0)))
+                sleep_scores.append(float(preds.get("mischief_managed", 0.0)))
                 captured_chunks.append(chunk)
 
             stream = sd.InputStream(
@@ -243,13 +296,14 @@ def run_tests():
             print(f"  ✓ Live audio captured: {len(captured_chunks)} chunks (~{len(captured_chunks)*0.08:.2f} seconds)")
             assert len(captured_chunks) >= 10, f"Expected at least 10 chunks, got {len(captured_chunks)}"
             print(f"  ✓ Audio RMS statistics: min={min(rms_levels):.2f}, avg={np.mean(rms_levels):.2f}, max={max(rms_levels):.2f}")
-            print(f"  ✓ Model inference results: count={len(scores)}, max_score={max(scores):.5f}, min_score={min(scores):.5f}")
-            assert len(scores) == len(captured_chunks), "Each audio chunk must yield an inference score"
-            print("  ✓ Real microphone audio inference verified on actual ONNX model (NOT simulated)")
+            print(f"  ✓ Wake model ({wake_key}) inference: count={len(wake_scores)}, max_score={max(wake_scores):.5f}, min_score={min(wake_scores):.5f}")
+            print(f"  ✓ Sleep model (mischief_managed) inference: count={len(sleep_scores)}, max_score={max(sleep_scores):.5f}, min_score={min(sleep_scores):.5f}")
+            assert len(wake_scores) == len(captured_chunks) and len(sleep_scores) == len(captured_chunks)
+            print("  ✓ Real microphone audio inference verified on BOTH actual ONNX models (NOT simulated)")
         except Exception as e:
             print(f"  ⚠ Live microphone test error: {e}")
     else:
-        print("  • Skipped live microphone inference: custom model not present.")
+        print("  • Skipped live microphone inference: custom models not present.")
 
     print("\n" + "=" * 60)
     print("ALL PYTHON AUDIO & WAKE-WORD TESTS PASSED!")
